@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -319,18 +320,118 @@ def test_connect_failure_is_logged_without_a_traceback(static_config, caplog):
 def test_failed_reconnects_are_logged_once_per_outage(static_config, caplog):
     """Paho only logs failed reconnects at debug, so they are logged here.
 
-    Once per outage, so a broker that is down for hours doesn't fill the log.
+    Once per outage, or when the reason changes, so a broker that is down for
+    hours doesn't fill the log.
     """
     mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
     assert client.on_connect_fail == mqtt._mqtt_on_connect_fail
 
     for _ in range(3):
         mqtt._mqtt_on_connect_fail(client, None)
-    assert caplog.text.count("Unable to reach the MQTT Broker") == 1
+    assert caplog.text.count("Unable to connect to the MQTT Broker") == 1
 
     mqtt._mqtt_on_connect(client, None, None, SUCCESS)
     mqtt._mqtt_on_connect_fail(client, None)
-    assert caplog.text.count("Unable to reach the MQTT Broker") == 2  # noqa: PLR2004
+    assert caplog.text.count("to the MQTT Broker (") == 2  # noqa: PLR2004
+
+
+def _fail_reconnect(mqtt, client, error):
+    """Call on_connect_fail the way paho does, inside its except block."""
+    try:
+        raise error
+    except OSError:
+        mqtt._mqtt_on_connect_fail(client, None)
+
+
+def test_failed_reconnects_log_the_reason(static_config, caplog):
+    """The reason paho hides is read from the exception being handled."""
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+
+    assert "Connection refused" in caplog.text
+
+
+def test_failed_reconnects_log_again_when_the_reason_changes(static_config, caplog):
+    """A new reason is logged straight away, the same one is not repeated."""
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+    _fail_reconnect(mqtt, client, TimeoutError("timed out"))
+
+    assert caplog.text.count("Connection refused") == 1
+    assert "timed out" in caplog.text
+
+
+def test_failed_reconnects_remind_that_it_is_still_retrying(
+    static_config,
+    caplog,
+    monkeypatch,
+):
+    """A long outage logs a reminder, so it is clear it is still retrying."""
+    from redreactor.components.mqtt import mqtt as mqtt_module
+
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+    now = [1000.0]
+    monkeypatch.setattr(mqtt_module.time, "monotonic", lambda: now[0])
+
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+    now[0] += mqtt_module.CONNECT_FAILURE_LOG_INTERVAL - 1
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+    assert "Still unable" not in caplog.text
+
+    now[0] += 1
+    _fail_reconnect(mqtt, client, ConnectionRefusedError(111, "Connection refused"))
+    assert "Still unable to connect to the MQTT Broker after 3 attempts" in caplog.text
+
+
+def _certificate_error(verify_code, verify_message):
+    error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    error.verify_code = verify_code
+    error.verify_message = verify_message
+    return error
+
+
+def test_hostname_mismatch_is_explained(static_config, caplog):
+    """A certificate for another hostname says so, and how to fix it."""
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+    client.connect.side_effect = _certificate_error(
+        62,
+        "Hostname mismatch, certificate is not valid for 'core-mosquitto'.",
+    )
+
+    mqtt.connect("core-mosquitto", 8883, 60)
+
+    assert (
+        "the broker's TLS certificate is not valid for the hostname "
+        "'core-mosquitto'" in caplog.text
+    )
+    assert "mqtt.tls.insecure" in caplog.text
+
+
+def test_unknown_certificate_authority_is_explained(static_config, caplog):
+    """A certificate that can't be verified points at ca_certs."""
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+    client.connect.side_effect = _certificate_error(18, "self-signed certificate")
+
+    mqtt.connect("core-mosquitto", 8883, 60)
+
+    assert "could not be verified: self-signed certificate. Set" in caplog.text
+    assert "mqtt.tls.ca_certs" in caplog.text
+
+
+def test_tls_on_a_plain_port_is_explained(static_config, caplog):
+    """A broker that drops the TLS handshake hints at the wrong port."""
+    mqtt, client = _make_mqtt(static_config, exit_on_fail=False)
+    client.connect.side_effect = ssl.SSLEOFError(
+        8,
+        "EOF occurred in violation of protocol",
+    )
+
+    mqtt.connect("core-mosquitto", 1883, 60)
+
+    assert "check that the port is the broker's TLS port" in caplog.text
 
 
 def test_listener_error_does_not_stop_the_mqtt_loop(static_config):
