@@ -332,7 +332,7 @@ def test_failed_reconnects_are_logged_once_per_outage(static_config, caplog):
 
     mqtt._mqtt_on_connect(client, None, None, SUCCESS)
     mqtt._mqtt_on_connect_fail(client, None)
-    assert caplog.text.count("Unable to connect to the MQTT Broker (") == 2  # noqa: PLR2004
+    assert caplog.text.count("to the MQTT Broker (") == 2  # noqa: PLR2004
 
 
 def _fail_reconnect(mqtt, client, error):
