@@ -6,7 +6,9 @@ Provides the connection and events around MQTT.
 from __future__ import annotations
 
 import logging
+import ssl
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 
 from paho.mqtt.client import Client, MQTTMessage, MQTTv5, MQTTv311
@@ -19,6 +21,14 @@ if TYPE_CHECKING:
     from paho.mqtt.client import DisconnectFlags
     from paho.mqtt.properties import Properties
     from paho.mqtt.reasoncodes import ReasonCode
+
+# OpenSSL's verify codes for a certificate issued for a different hostname or
+# IP address
+X509_V_ERR_HOSTNAME_MISMATCH = 62
+X509_V_ERR_IP_ADDRESS_MISMATCH = 64
+
+# Seconds between the reminders that a failed connection is still retrying
+CONNECT_FAILURE_LOG_INTERVAL = 600
 
 
 class MQTT:
@@ -42,6 +52,14 @@ class MQTT:
 
     # Failed (re)connection attempts since the last connection
     _connect_failures: int = 0
+
+    # Reason last logged for a failed connection, and when, so a long outage
+    # still shows it is retrying without logging every attempt
+    _connect_failure_reason: str = ""
+    _connect_failure_logged_at: float = 0.0
+
+    # Broker being connected to, used to explain certificate errors
+    _broker: str = ""
 
     def __init__(
         self,
@@ -170,6 +188,7 @@ class MQTT:
     ) -> None:
         """MQTT Connect to the Broker."""
         self.logger.debug("Initiating connection to Broker: %s:%i", broker, port)
+        self._broker = broker
 
         try:
             self._client.connect(host=broker, port=port, keepalive=timeout)
@@ -177,15 +196,19 @@ class MQTT:
             # OSError covers refused connections, timeouts, DNS failures and an
             # unreachable network (common while a Pi is still booting). The
             # reason is enough to fix it, a traceback would only bury it.
+            reason = self._describe_connect_error(error)
             self.logger.error(  # noqa: TRY400
                 "Unable to connect to the MQTT Broker %s:%i (%s)%s",
                 broker,
                 port,
-                error,
+                reason,
                 "" if self._exit_on_fail else ", retrying",
             )
-            # Already logged, so the retries don't log it again
+            # Already logged, so the retries only log it again when the reason
+            # changes or the outage goes on
             self._connect_failures = 1
+            self._connect_failure_reason = reason
+            self._connect_failure_logged_at = time.monotonic()
 
             if self._exit_on_fail:
                 # Non-zero so a supervisor (systemd Restart=on-failure) retries
@@ -208,6 +231,7 @@ class MQTT:
         if not reason_code.is_failure:
             self.logger.info("Connected to MQTT Broker")
             self._connect_failures = 0
+            self._connect_failure_reason = ""
 
             # Replace any retained Last Will `offline` straight away, rather
             # than waiting for the first report
@@ -239,14 +263,66 @@ class MQTT:
         """MQTT connection attempt failed, paho retries it with a backoff.
 
         paho only logs these at debug level, so without this a broker that is
-        down or unreachable would leave nothing in the log. Logged once per
-        outage rather than on every attempt.
+        down or unreachable would leave nothing in the log. The reason is
+        logged at the start of an outage and whenever it changes, and a
+        reminder that it is still retrying at most every few minutes, so a
+        broker that is down for hours doesn't fill the log.
         """
         self._connect_failures += 1
-        if self._connect_failures == 1:
+
+        # paho calls this from inside its `except OSError` block without
+        # passing the error, so it is read from the exception being handled
+        error = sys.exception()
+        reason = (
+            self._describe_connect_error(error)
+            if isinstance(error, OSError)
+            else "unable to reach it"
+        )
+
+        now = time.monotonic()
+        if self._connect_failures == 1 or reason != self._connect_failure_reason:
             self.logger.warning(
-                "Unable to reach the MQTT Broker, retrying until it is back",
+                "Unable to connect to the MQTT Broker (%s), retrying until it is back",
+                reason,
             )
+        elif now - self._connect_failure_logged_at >= CONNECT_FAILURE_LOG_INTERVAL:
+            self.logger.warning(
+                "Still unable to connect to the MQTT Broker after %i attempts "
+                "(%s), retrying",
+                self._connect_failures,
+                reason,
+            )
+        else:
+            return
+        self._connect_failure_reason = reason
+        self._connect_failure_logged_at = now
+
+    def _describe_connect_error(self, error: OSError) -> str:
+        """Explain a failed connection, with a hint for the common TLS mistakes."""
+        if isinstance(error, ssl.SSLCertVerificationError):
+            if error.verify_code in {
+                X509_V_ERR_HOSTNAME_MISMATCH,
+                X509_V_ERR_IP_ADDRESS_MISMATCH,
+            }:
+                return (
+                    "the broker's TLS certificate is not valid for the hostname "
+                    f"'{self._broker}'. Set the broker to a name the certificate "
+                    "was issued for, or turn on `mqtt.tls.insecure` to skip the "
+                    "hostname check"
+                )
+            problem = error.verify_message.rstrip(".")
+            return (
+                f"the broker's TLS certificate could not be verified: {problem}. "
+                "Set `mqtt.tls.ca_certs` to the CA certificate that signed it"
+            )
+        if isinstance(error, ssl.SSLEOFError | ssl.SSLZeroReturnError) or (
+            isinstance(error, ssl.SSLError) and error.reason == "WRONG_VERSION_NUMBER"
+        ):
+            return (
+                f"{error}. The broker closed the TLS handshake, check that the "
+                "port is the broker's TLS port, or turn off `mqtt.tls.enabled`"
+            )
+        return str(error)
 
     def _mqtt_on_disconnect(
         self,
