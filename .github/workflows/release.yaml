@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       environment: ${{ steps.release.outputs.environment }}
+      publish: ${{ steps.changes.outputs.publish || 'true' }}
       ref: ${{ steps.release.outputs.ref }}
       version: ${{ steps.release.outputs.version }}
     steps:
@@ -70,11 +71,35 @@ jobs:
           echo "environment=${environment}" >> "$GITHUB_OUTPUT"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: 🔍 Check the changes reach the edge app
+        # Development dependency updates, CI, tests and docs don't change the
+        # app, so they don't get an alpha. The changes are counted from the
+        # last alpha, so a skipped commit still ships with the next one that
+        # does reach the app
+        id: changes
+        if: steps.release.outputs.environment == 'edge'
+        env:
+          REF: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          if ! base=$(git describe --tags --abbrev=0 --match '[0-9]*a[0-9]*' "${REF}" 2>/dev/null); then
+            echo "No earlier alpha to compare with, publishing"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Comparing ${REF} with the last alpha, ${base}"
+          python3 .github/scripts/edge_changes.py "${base}" "${REF}" 2> "${RUNNER_TEMP}/reasons.txt" >> "$GITHUB_OUTPUT"
+          cat "${RUNNER_TEMP}/reasons.txt"
+          {
+            echo "### Changes since ${base}"
+            echo
+            sed 's/^/- /' "${RUNNER_TEMP}/reasons.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: 👷 Build & Release
     needs:
       - information
+    if: needs.information.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -161,9 +186,12 @@ jobs:
     name: 📢 Update the ${{ needs.information.outputs.environment }} app
     # Runs after the release job, so a stable version is already on PyPI
     if: |
-      needs.information.outputs.environment == 'stable'
-      || needs.information.outputs.environment == 'beta'
-      || needs.information.outputs.environment == 'edge'
+      needs.information.outputs.publish == 'true'
+      && (
+        needs.information.outputs.environment == 'stable'
+        || needs.information.outputs.environment == 'beta'
+        || needs.information.outputs.environment == 'edge'
+      )
     needs:
       - information
       - release
